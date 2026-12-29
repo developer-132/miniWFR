@@ -374,8 +374,8 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
             val valueDict = obj.objectForKey("Value") as? NSDictionary ?: return obj.toString()
             val attachments = valueDict.objectForKey("attachmentsByRange") as? NSDictionary
             val rawString = valueDict.objectForKey("string")?.toString()
-            if (rawString != null && attachments != null) {
-                var result = rawString
+                        if (rawString != null && attachments != null) {
+                var result: String = rawString
                 for (key in attachments.allKeys()) {
                     val att = attachments.objectForKey(key) as? NSDictionary
                     val varValue = resolveVariableDict(att)
@@ -383,6 +383,7 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
                 }
                 return result
             }
+
             return resolveVariableDict(valueDict)
         }
         return obj.toString()
