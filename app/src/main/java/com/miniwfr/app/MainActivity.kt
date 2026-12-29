@@ -8,20 +8,26 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import com.dd.plist.NSArray
-import com.dd.plist.NSDictionary
-import com.dd.plist.PropertyListParser
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var logView: TextView
+    private lateinit var engine: ShortcutEngine
 
     private val pickFile = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { parseShortcut(it) }
+        uri?.let { runShortcutFromUri(it) }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        engine = ShortcutEngine(this) { line ->
+            runOnUiThread {
+                logView.append("$line\n")
+            }
+        }
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -29,12 +35,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btn = Button(this).apply {
-            text = "Open .shortcut File"
+            text = "Pick & Run .shortcut File"
             setOnClickListener { pickFile.launch("*/*") }
         }
 
         logView = TextView(this).apply {
-            text = "miniWFR ready. Pick a .shortcut file to inspect its actions."
+            text = "miniWFR (iOS 17 Engine) ready.\n\n"
             setPadding(0, 32, 0, 0)
         }
 
@@ -42,27 +48,22 @@ class MainActivity : AppCompatActivity() {
         layout.addView(btn)
         layout.addView(scroll)
         setContentView(layout)
+
+        // Handle .shortcut files opened directly from Samsung My Files / Share Sheet
+        intent?.data?.let { runShortcutFromUri(it) }
     }
 
-    private fun parseShortcut(uri: Uri) {
-        try {
-            contentResolver.openInputStream(uri)?.use { stream ->
-                val root = PropertyListParser.parse(stream) as? NSDictionary
-                val actions = root?.objectForKey("WFWorkflowActions") as? NSArray
-                if (actions == null) {
-                    logView.text = "No WFWorkflowActions found."
-                    return
-                }
-                val sb = StringBuilder("Found ${actions.count()} actions:\n\n")
-                for (i in 0 until actions.count()) {
-                    val action = actions.objectAtIndex(i) as? NSDictionary
-                    val id = action?.objectForKey("WFWorkflowActionIdentifier")?.toString() ?: "Unknown"
-                    sb.append("${i + 1}. $id\n")
-                }
-                logView.text = sb.toString()
+    private fun runShortcutFromUri(uri: Uri) {
+        logView.text = "Loading shortcut...\n"
+        lifecycleScope.launch {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read file")
+                val root = engine.parseBytes(bytes)
+                engine.run(root)
+            } catch (e: Exception) {
+                logView.append("❌ Error: ${e.message}\n")
             }
-        } catch (e: Exception) {
-            logView.text = "Error reading file (may be iOS 15+ signed): ${e.message}"
         }
     }
 }
