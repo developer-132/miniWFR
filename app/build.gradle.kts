@@ -29,4 +29,6 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
     implementation("com.googlecode.plist:dd-plist:1.27")
+
+implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
 }
