@@ -1,4 +1,4 @@
-name: Build APK
+name: Build miniWFR APK
 on: [push, workflow_dispatch]
 
 jobs:
@@ -18,5 +18,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: shortcut-runner-apk
+          name: miniWFR-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
