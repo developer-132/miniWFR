@@ -8,6 +8,8 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 
@@ -24,8 +26,14 @@ class MainActivity : AppCompatActivity() {
         if (uris.isNotEmpty()) {
             Intent(this, ShortcutService::class.java).apply {
                 putParcelableArrayListExtra(ShortcutService.EXTRA_URIS, ArrayList(uris))
-                intent?.clipData?.let { clipData = it }
-                addFlags(intent?.flags?.and(Intent.FLAG_GRANT_READ_URI_PERMISSION) ?: 0)
+                clipData = android.content.ClipData.newUri(
+                    contentResolver,
+                    "Shortcut files",
+                    uris.first()
+                ).apply {
+                    uris.drop(1).forEach { addItem(android.content.ClipData.Item(it)) }
+                }
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 startForegroundServiceCompat(this)
             }
         } else {
@@ -38,10 +46,10 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun setContentLayout() {
+    private fun setContentLayout(status: String = "miniWFR\nWaiting for shortcut actions...") {
         val root = FrameLayout(this).apply { setPadding(48, 48, 48, 48) }
         val text = TextView(this).apply {
-            text = "miniWFR\nWaiting for shortcut actions..."
+            text = status
             textSize = 18f
         }
         root.addView(text)
@@ -122,17 +130,7 @@ class MainActivity : AppCompatActivity() {
                         .show()
                 }
                 is InteractionRequest.Choose -> {
-                    AlertDialog.Builder(this)
-                        .setTitle(request.title)
-                        .setMessage(request.prompt)
-                        .setCancelable(false)
-                        .setItems(request.items.toTypedArray()) { _, index ->
-                            ShortcutInteractionHub.complete(index)
-                        }
-                        .setNegativeButton("Cancel") { _, _ ->
-                            ShortcutInteractionHub.complete(-1)
-                        }
-                        .show()
+                    showChooseScreen(request)
                 }
                 InteractionRequest.PickImage -> {
                     startActivityForResult(
@@ -157,6 +155,76 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun showChooseScreen(request: InteractionRequest.Choose) {
+        val padding = (24 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(padding, padding, padding, padding)
+        }
+        root.addView(
+            TextView(this).apply {
+                text = request.title
+                textSize = 24f
+            }
+        )
+        if (request.prompt.isNotBlank()) {
+            root.addView(
+                TextView(this).apply {
+                    text = request.prompt
+                    textSize = 16f
+                    setPadding(0, padding / 2, 0, padding / 2)
+                }
+            )
+        }
+
+        val options = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        request.items.forEachIndexed { index, item ->
+            options.addView(
+                TextView(this).apply {
+                    text = item
+                    textSize = 18f
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    minHeight = (56 * resources.displayMetrics.density).toInt()
+                    setPadding(padding / 2, 0, padding / 2, 0)
+                    isClickable = true
+                    isFocusable = true
+                    setBackgroundResource(android.R.drawable.list_selector_background)
+                    setOnClickListener {
+                        setContentLayout("miniWFR\nShortcut is running...")
+                        ShortcutInteractionHub.complete(index)
+                    }
+                }
+            )
+        }
+        root.addView(
+            ScrollView(this).apply {
+                addView(options)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            }
+        )
+        root.addView(
+            TextView(this).apply {
+                text = "Cancel"
+                textSize = 16f
+                gravity = android.view.Gravity.CENTER
+                minHeight = (48 * resources.displayMetrics.density).toInt()
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    setContentLayout("miniWFR\nShortcut is running...")
+                    ShortcutInteractionHub.complete(-1)
+                }
+            }
+        )
+        setContentView(root)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
