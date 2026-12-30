@@ -19,7 +19,9 @@ class ShortcutService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val pendingUris = ArrayDeque<Uri>()
     private var running = false
+    private var latestStartId = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -27,6 +29,7 @@ class ShortcutService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
         val uris = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableArrayListExtra(EXTRA_URIS, Uri::class.java)
         } else {
@@ -36,17 +39,25 @@ class ShortcutService : Service() {
 
         if (uris.isNotEmpty()) {
             startForeground(NOTIFICATION_ID, runningNotification("Starting shortcut"))
-            runShortcut(uris.first(), startId)
-        } else {
+            pendingUris.addAll(uris)
+            runNextShortcut()
+        } else if (!running && pendingUris.isEmpty()) {
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelfResult(startId)
         }
 
         return START_NOT_STICKY
     }
 
-    private fun runShortcut(uri: Uri, startId: Int) {
+    private fun runNextShortcut() {
         if (running) return
+
+        val uri = if (pendingUris.isEmpty()) null else pendingUris.removeFirst()
+        if (uri == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelfResult(latestStartId)
+            return
+        }
 
         running = true
         scope.launch {
@@ -67,10 +78,14 @@ class ShortcutService : Service() {
             } catch (error: Exception) {
                 updateNotification("Error: ${error.message}")
             } finally {
+                if (pendingUris.isEmpty()) delay(1500)
                 running = false
-                delay(1500)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                if (pendingUris.isNotEmpty()) {
+                    runNextShortcut()
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelfResult(latestStartId)
+                }
             }
         }
     }

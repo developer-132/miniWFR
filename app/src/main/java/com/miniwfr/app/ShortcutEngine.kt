@@ -137,32 +137,44 @@ class ShortcutEngine(
 
                         if (mode == 0) {
                             val menuItems = params.objectForKey("WFMenuItems") as? NSArray
-                            val items = menuItems?.let(::resolveMenuItems).orEmpty()
+                            val branchMarkers = branches.filter {
+                                it.second == 1 && it.first > pc && it.first < endIndex
+                            }
+                            val items = menuItems?.let(::resolveMenuItems)
+                                .orEmpty()
+                                .ifEmpty {
+                                    branchMarkers.map { resolveMenuBranchTitle(actions[it.first]) }
+                                }
                             val prompt =
                                 resolveParam(params.objectForKey("WFMenuPrompt"))
                                     .ifEmpty { "Choose" }
                             val selected = ui().choose(prompt, items)
                             val selectedTitle = items.getOrNull(selected)
 
-                            val matchingBranch =
-                                branches.firstOrNull { (index, branchMode) ->
-                                    branchMode == 1 &&
-                                        index > pc &&
-                                        index < endIndex &&
-                                        resolveMenuBranchTitle(actions[index])
-                                            .equals(selectedTitle, ignoreCase = true)
-                                }?.first
+                            val selectedMarker = branchMarkers.getOrNull(selected)?.first
+                            val normalizedTitle = normalizeMenuTitle(selectedTitle.orEmpty())
+                            val matchingBranch = selectedMarker?.takeIf {
+                                normalizeMenuTitle(resolveMenuBranchTitle(actions[it])) ==
+                                    normalizedTitle
+                            } ?: branchMarkers.firstOrNull { (index, _) ->
+                                normalizeMenuTitle(resolveMenuBranchTitle(actions[index])) ==
+                                    normalizedTitle
+                            }?.first
 
                             val fallbackBranch =
-                                branches.firstOrNull { (index, branchMode) ->
+                                branchMarkers.firstOrNull { (index, branchMode) ->
                                     branchMode == 1 &&
-                                        index > pc &&
-                                        index < endIndex &&
                                         resolveMenuBranchTitle(actions[index])
                                             .contains("Other", ignoreCase = true)
                                 }?.first
 
-                            pc = matchingBranch ?: fallbackBranch ?: endIndex
+                            pc = when {
+                                selected < 0 -> endIndex
+                                matchingBranch != null -> matchingBranch
+                                selectedMarker != null && selectedMarker < endIndex ->
+                                    selectedMarker
+                                else -> fallbackBranch ?: endIndex
+                            }
                         } else if (mode == 1) {
                             // Branches not chosen are skipped when execution reaches their marker.
                             pc = endIndex
@@ -724,13 +736,22 @@ class ShortcutEngine(
             .ifEmpty { resolveParam(params.objectForKey("WFMenuItemAttributedTitle")) }
     }
 
+    private fun normalizeMenuTitle(title: String): String =
+        title.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
+
     private fun resolveMenuItems(items: NSArray): List<String> {
         val result = mutableListOf<String>()
         for (index in 0 until items.count()) {
             val item = items.objectAtIndex(index)
             result += when (item) {
                 is NSString, is NSNumber -> item.toString()
-                is NSDictionary -> resolveParam(item)
+                is NSDictionary -> resolveParam(
+                    item.objectForKey("WFMenuItemTitle")
+                        ?: item.objectForKey("WFMenuItemAttributedTitle")
+                        ?: item.objectForKey("Title")
+                        ?: item.objectForKey("title")
+                        ?: item
+                )
                 else -> item.toString()
             }
         }
@@ -965,16 +986,16 @@ class ShortcutEngine(
             val valueDict = obj.objectForKey("Value") as? NSDictionary
             if (valueDict?.objectForKey("Type")?.toString() == "ActionOutput") {
                 val outputUuid = valueDict.objectForKey("OutputUUID")?.toString().orEmpty()
-                return magicVariables[outputUuid] ?: currentInput
+                return magicVariables[outputUuid]
             }
             if (valueDict?.objectForKey("Type")?.toString() == "Variable") {
                 val name =
                     valueDict.objectForKey("VariableName")?.toString().orEmpty()
-                return namedVariables[name] ?: currentInput
+                return namedVariables[name]
             }
         }
         val resolved = resolveParam(obj)
-        return resolved.ifEmpty { currentInput }
+        return resolved
     }
 
     private fun resolveParam(obj: NSObject?): String {
@@ -990,10 +1011,10 @@ class ShortcutEngine(
 
             if (rawString != null && attachments != null) {
                 var result: String = rawString
-                for (key in attachments.allKeys()) {
+                for (key in attachments.allKeys().sortedBy { attachmentRangeStart(it.toString()) }) {
                     val attachment = attachments.objectForKey(key) as? NSDictionary
                     val value = resolveVariableDict(attachment)
-                    result = result.replace("\uFFFC", value)
+                    result = result.replaceFirst("\uFFFC", value)
                 }
                 return result
             }
@@ -1084,6 +1105,9 @@ class ShortcutEngine(
             else -> dict.objectForKey("string")?.toString() ?: ""
         }
     }
+
+    private fun attachmentRangeStart(key: String): Int =
+        Regex("\\d+").find(key)?.value?.toIntOrNull() ?: Int.MAX_VALUE
 
     private fun mapAppleBundleToAndroid(bundleId: String): String {
         return when (bundleId) {
