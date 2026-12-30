@@ -1,6 +1,5 @@
 package com.miniwfr.app
 
-import android.app.AlertDialog
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ClipData
@@ -18,7 +17,6 @@ import com.dd.plist.NSObject
 import com.dd.plist.NSString
 import com.dd.plist.PropertyListParser
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,29 +27,36 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import kotlin.coroutines.resume
 
-class ShortcutEngine(private val context: Context, private val log: (String) -> Unit) {
-
+class ShortcutEngine(
+    private val context: Context,
+    private val log: (String) -> Unit
+) {
     private val namedVariables = mutableMapOf<String, Any?>()
     private val magicVariables = mutableMapOf<String, Any?>()
     private var currentInput: Any? = null
 
-    /** Extracts raw bplist00 payload even from iOS 15-17 signed .shortcut files */
+    /** Extracts the bplist00 payload, including from signed .shortcut files. */
     fun parseBytes(rawBytes: ByteArray): NSDictionary {
-        val magic = byteArrayOf(0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x30, 0x30) // "bplist00"
+        val magic = byteArrayOf(
+            0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x30, 0x30
+        ) // "bplist00"
+
         val startIndex = indexOfBytes(rawBytes, magic)
         val plistBytes = if (startIndex > 0) {
-            log("Stripped ${startIndex}-byte iOS 15+ signature wrapper.")
+            log("Stripped ${startIndex}-byte signature wrapper.")
             rawBytes.copyOfRange(startIndex, rawBytes.size)
         } else {
             rawBytes
         }
+
         return PropertyListParser.parse(plistBytes) as? NSDictionary
             ?: throw IllegalArgumentException("Invalid shortcut root dictionary.")
     }
 
     private fun indexOfBytes(data: ByteArray, pattern: ByteArray): Int {
+        if (pattern.isEmpty() || data.size < pattern.size) return -1
+
         for (i in 0..data.size - pattern.size) {
             var match = true
             for (j in pattern.indices) {
@@ -70,17 +75,23 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
         magicVariables.clear()
         currentInput = initialInput
 
-        val actionsArray = root.objectForKey("WFWorkflowActions") as? NSArray ?: return
-        val actions = (0 until actionsArray.count()).mapNotNull { actionsArray.objectAtIndex(it) as? NSDictionary }
+        val actionsArray = root.objectForKey("WFWorkflowActions") as? NSArray
+            ?: throw IllegalArgumentException("Shortcut contains no workflow actions.")
 
-        // Map GroupingIdentifier blocks for If / Repeat / Choose from Menu
+        val actions = (0 until actionsArray.count())
+            .mapNotNull { actionsArray.objectAtIndex(it) as? NSDictionary }
+
+        // Map grouped control-flow actions such as If and Repeat.
         val groupMap = mutableMapOf<String, MutableList<Pair<Int, Int>>>()
-        actions.forEachIndexed { idx, dict ->
-            val params = dict.objectForKey("WFWorkflowActionParameters") as? NSDictionary
+        actions.forEachIndexed { index, dict ->
+            val params =
+                dict.objectForKey("WFWorkflowActionParameters") as? NSDictionary
             val groupId = params?.objectForKey("GroupingIdentifier")?.toString()
-            val mode = (params?.objectForKey("WFControlFlowMode") as? NSNumber)?.intValue()
+            val mode =
+                (params?.objectForKey("WFControlFlowMode") as? NSNumber)?.intValue()
+
             if (groupId != null && mode != null) {
-                groupMap.getOrPut(groupId) { mutableListOf() }.add(idx to mode)
+                groupMap.getOrPut(groupId) { mutableListOf() }.add(index to mode)
             }
         }
 
@@ -90,102 +101,133 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
 
         while (pc < actions.size) {
             val action = actions[pc]
-            val id = action.objectForKey("WFWorkflowActionIdentifier")?.toString() ?: ""
-            val params = action.objectForKey("WFWorkflowActionParameters") as? NSDictionary ?: NSDictionary()
+            val id = action.objectForKey("WFWorkflowActionIdentifier")?.toString().orEmpty()
+            val params =
+                action.objectForKey("WFWorkflowActionParameters") as? NSDictionary
+                    ?: NSDictionary()
             val uuid = params.objectForKey("UUID")?.toString()
             val groupId = params.objectForKey("GroupingIdentifier")?.toString()
-            val mode = (params.objectForKey("WFControlFlowMode") as? NSNumber)?.intValue() ?: 0
+            val mode =
+                (params.objectForKey("WFControlFlowMode") as? NSNumber)?.intValue() ?: 0
 
             log("▶ [${pc + 1}/${actions.size}] ${id.removePrefix("is.workflow.actions.")}")
 
             when (id) {
-                "is.workflow.actions.comment", "is.workflow.actions.nothing" -> { /* No-op */ }
+                "is.workflow.actions.comment",
+                "is.workflow.actions.nothing" -> Unit
 
                 "is.workflow.actions.gettext" -> {
                     currentInput = resolveParam(params.objectForKey("WFTextActionText"))
                 }
 
                 "is.workflow.actions.number" -> {
-                    val numStr = resolveParam(params.objectForKey("WFNumberActionNumber"))
-                    currentInput = numStr.toDoubleOrNull() ?: 0.0
+                    val number = resolveParam(params.objectForKey("WFNumberActionNumber"))
+                    currentInput = number.toDoubleOrNull() ?: 0.0
                 }
 
                 "is.workflow.actions.setvariable" -> {
                     val name = resolveParam(params.objectForKey("WFVariableName"))
-                    val value = resolveInputOrParam(params.objectForKey("WFInput"))
-                    namedVariables[name] = value
+                    namedVariables[name] = resolveInputOrParam(params.objectForKey("WFInput"))
                 }
 
                 "is.workflow.actions.getvariable" -> {
-                    val v = resolveParam(params.objectForKey("WFVariable"))
-                    currentInput = namedVariables[v] ?: v
+                    val name = resolveParam(params.objectForKey("WFVariable"))
+                    currentInput = namedVariables[name] ?: name
                 }
 
                 "is.workflow.actions.appendvariable" -> {
                     val name = resolveParam(params.objectForKey("WFVariableName"))
                     val existing = namedVariables[name]?.toString().orEmpty()
-                    val addition = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
-                    namedVariables[name] = if (existing.isEmpty()) addition else "$existing\n$addition"
+                    val addition =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    namedVariables[name] =
+                        if (existing.isEmpty()) addition else "$existing\n$addition"
                 }
 
                 "is.workflow.actions.text.changecase" -> {
-                    val text = resolveInputOrParam(params.objectForKey("text"))?.toString().orEmpty()
+                    val text =
+                        resolveInputOrParam(params.objectForKey("text"))?.toString().orEmpty()
                     currentInput = when (resolveParam(params.objectForKey("WFCaseType"))) {
                         "UPPERCASE" -> text.uppercase()
                         "lowercase" -> text.lowercase()
-                        "Capitalize Every Word" -> text.split(" ").joinToString(" ") { it.replaceFirstChar(Char::titlecase) }
+                        "Capitalize Every Word" ->
+                            text.split(" ").joinToString(" ") {
+                                it.replaceFirstChar(Char::titlecase)
+                            }
                         else -> text
                     }
                 }
 
                 "is.workflow.actions.text.replace" -> {
-                    val text = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    val text =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
                     val find = resolveParam(params.objectForKey("WFReplaceTextFind"))
                     val replace = resolveParam(params.objectForKey("WFReplaceTextReplace"))
-                    val isRegex = (params.objectForKey("WFReplaceTextRegularExpression") as? NSNumber)?.boolValue() == true
-                    currentInput = if (isRegex) text.replace(Regex(find), replace) else text.replace(find, replace)
+                    val isRegex =
+                        (params.objectForKey("WFReplaceTextRegularExpression") as? NSNumber)
+                            ?.boolValue() == true
+                    currentInput =
+                        if (isRegex) text.replace(Regex(find), replace)
+                        else text.replace(find, replace)
                 }
 
                 "is.workflow.actions.text.split" -> {
-                    val text = resolveInputOrParam(params.objectForKey("text"))?.toString().orEmpty()
-                    val sep = when (resolveParam(params.objectForKey("WFTextSeparator"))) {
+                    val text =
+                        resolveInputOrParam(params.objectForKey("text"))?.toString().orEmpty()
+                    val separator = when (resolveParam(params.objectForKey("WFTextSeparator"))) {
                         "Spaces" -> " "
                         "Every Character" -> ""
-                        "Custom" -> resolveParam(params.objectForKey("WFTextCustomSeparator"))
+                        "Custom" ->
+                            resolveParam(params.objectForKey("WFTextCustomSeparator"))
                         else -> "\n"
                     }
-                    currentInput = if (sep.isEmpty()) text.map { it.toString() } else text.split(sep)
+                    currentInput =
+                        if (separator.isEmpty()) text.map { it.toString() }
+                        else text.split(separator)
                 }
 
                 "is.workflow.actions.text.combine" -> {
-                    val list = (currentInput as? List<*>) ?: listOf(currentInput)
-                    val sep = when (resolveParam(params.objectForKey("WFTextSeparator"))) {
+                    val list = currentInput as? List<*> ?: listOf(currentInput)
+                    val separator = when (resolveParam(params.objectForKey("WFTextSeparator"))) {
                         "Spaces" -> " "
-                        "Custom" -> resolveParam(params.objectForKey("WFTextCustomSeparator"))
+                        "Custom" ->
+                            resolveParam(params.objectForKey("WFTextCustomSeparator"))
                         else -> "\n"
                     }
-                    currentInput = list.joinToString(sep)
+                    currentInput = list.joinToString(separator)
                 }
 
                 "is.workflow.actions.urlencode" -> {
-                    val text = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
-                    val encodeMode = resolveParam(params.objectForKey("WFEncodeMode"))
-                    currentInput = if (encodeMode == "Decode") java.net.URLDecoder.decode(text, "UTF-8") else URLEncoder.encode(text, "UTF-8")
+                    val text =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    val mode = resolveParam(params.objectForKey("WFEncodeMode"))
+                    currentInput =
+                        if (mode == "Decode") {
+                            java.net.URLDecoder.decode(text, "UTF-8")
+                        } else {
+                            URLEncoder.encode(text, "UTF-8")
+                        }
                 }
 
                 "is.workflow.actions.base64encode" -> {
-                    val text = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
-                    val encodeMode = resolveParam(params.objectForKey("WFEncodeMode"))
-                    currentInput = if (encodeMode == "Decode") {
-                        String(Base64.decode(text, Base64.DEFAULT))
-                    } else {
-                        Base64.encodeToString(text.toByteArray(), Base64.NO_WRAP)
-                    }
+                    val text =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    val mode = resolveParam(params.objectForKey("WFEncodeMode"))
+                    currentInput =
+                        if (mode == "Decode") {
+                            String(Base64.decode(text, Base64.DEFAULT))
+                        } else {
+                            Base64.encodeToString(text.toByteArray(), Base64.NO_WRAP)
+                        }
                 }
 
                 "is.workflow.actions.math" -> {
-                    val a = resolveInputOrParam(params.objectForKey("WFInput"))?.toString()?.toDoubleOrNull() ?: 0.0
-                    val b = resolveParam(params.objectForKey("WFMathOperand")).toDoubleOrNull() ?: 0.0
+                    val a =
+                        resolveInputOrParam(params.objectForKey("WFInput"))
+                            ?.toString()?.toDoubleOrNull() ?: 0.0
+                    val b =
+                        resolveParam(params.objectForKey("WFMathOperand"))
+                            .toDoubleOrNull() ?: 0.0
                     currentInput = when (resolveParam(params.objectForKey("WFMathOperation"))) {
                         "+" -> a + b
                         "-" -> a - b
@@ -196,110 +238,144 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
                 }
 
                 "is.workflow.actions.date" -> {
-                    val date = Date()
-                    currentInput = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(date)
+                    currentInput = SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm:ss",
+                        Locale.getDefault()
+                    ).format(Date())
                 }
 
                 "is.workflow.actions.getclipboard" -> {
-                    currentInput = withContext(Dispatchers.Main) {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-                    }
+                    currentInput = readClipboard()
                 }
 
                 "is.workflow.actions.setclipboard" -> {
-                    val text = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
-                    withContext(Dispatchers.Main) {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("miniWFR", text))
-                    }
+                    val text =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    writeClipboard(text)
                 }
 
                 "is.workflow.actions.downloadurl" -> {
-                    val urlStr = resolveInputOrParam(params.objectForKey("WFURL"))?.toString().orEmpty()
-                    val method = resolveParam(params.objectForKey("WFHTTPMethod")).ifEmpty { "GET" }
+                    val urlString =
+                        resolveInputOrParam(params.objectForKey("WFURL"))?.toString().orEmpty()
+                    val method =
+                        resolveParam(params.objectForKey("WFHTTPMethod")).ifEmpty { "GET" }
+
                     currentInput = withContext(Dispatchers.IO) {
-                        val conn = URL(urlStr).openConnection() as HttpURLConnection
-                        conn.requestMethod = method
-                        conn.connectTimeout = 10000
-                        conn.readTimeout = 10000
-                        conn.inputStream.bufferedReader().use { it.readText() }
+                        val connection =
+                            URL(urlString).openConnection() as HttpURLConnection
+                        try {
+                            connection.requestMethod = method
+                            connection.connectTimeout = 10_000
+                            connection.readTimeout = 10_000
+                            connection.inputStream.bufferedReader().use { it.readText() }
+                        } finally {
+                            connection.disconnect()
+                        }
                     }
                 }
 
                 "is.workflow.actions.detect.dictionary" -> {
-                    val raw = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty().trim()
-                    currentInput = if (raw.startsWith("[")) JSONArray(raw) else JSONObject(raw)
+                    val raw =
+                        resolveInputOrParam(params.objectForKey("WFInput"))
+                            ?.toString().orEmpty().trim()
+                    currentInput =
+                        if (raw.startsWith("[")) JSONArray(raw) else JSONObject(raw)
                 }
 
                 "is.workflow.actions.getvalueforkey" -> {
                     val key = resolveParam(params.objectForKey("WFDictionaryKey"))
-                    val obj = resolveInputOrParam(params.objectForKey("WFInput"))
-                    currentInput = when (obj) {
-                        is JSONObject -> obj.opt(key)
-                        is String -> JSONObject(obj).opt(key)
+                    val value = resolveInputOrParam(params.objectForKey("WFInput"))
+                    currentInput = when (value) {
+                        is JSONObject -> value.opt(key)
+                        is String -> JSONObject(value).opt(key)
                         else -> null
                     }
                 }
 
                 "is.workflow.actions.openurl" -> {
-                    val urlStr = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    val urlString =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
                     withContext(Dispatchers.Main) {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(urlString))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
                     }
                 }
 
                 "is.workflow.actions.openapp" -> {
                     val bundleId = resolveParam(params.objectForKey("WFAppIdentifier"))
-                    val androidPkg = mapAppleBundleToAndroid(bundleId)
+                    val androidPackage = mapAppleBundleToAndroid(bundleId)
                     withContext(Dispatchers.Main) {
-                        val launchIntent = context.packageManager.getLaunchIntentForPackage(androidPkg)
+                        val launchIntent =
+                            context.packageManager.getLaunchIntentForPackage(androidPackage)
                         if (launchIntent != null) {
+                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             context.startActivity(launchIntent)
                         } else {
-                            log("⚠️ App not installed for $bundleId ($androidPkg)")
+                            log("⚠️ App not installed for $bundleId ($androidPackage)")
                         }
                     }
                 }
 
-                "is.workflow.actions.alert", "is.workflow.actions.showresult" -> {
-                    val title = resolveParam(params.objectForKey("WFAlertActionTitle")).ifEmpty { "miniWFR" }
-                    val msg = if (id.endsWith("showresult")) {
-                        resolveInputOrParam(params.objectForKey("Text"))?.toString().orEmpty()
-                    } else {
-                        resolveParam(params.objectForKey("WFAlertActionMessage"))
-                    }
-                    showDialog(title, msg)
+                "is.workflow.actions.alert",
+                "is.workflow.actions.showresult" -> {
+                    val title =
+                        resolveParam(params.objectForKey("WFAlertActionTitle"))
+                            .ifEmpty { "miniWFR" }
+                    val message =
+                        if (id.endsWith("showresult")) {
+                            resolveInputOrParam(params.objectForKey("Text"))
+                                ?.toString().orEmpty()
+                        } else {
+                            resolveParam(params.objectForKey("WFAlertActionMessage"))
+                        }
+                    postNotification(title, message)
                 }
 
                 "is.workflow.actions.ask" -> {
-                    val prompt = resolveParam(params.objectForKey("WFAskActionPrompt")).ifEmpty { "Enter input:" }
-                    val defaultVal = resolveParam(params.objectForKey("WFAskActionDefaultAnswer"))
-                    currentInput = showPromptDialog(prompt, defaultVal)
+                    val prompt =
+                        resolveParam(params.objectForKey("WFAskActionPrompt"))
+                            .ifEmpty { "Input requested by shortcut" }
+                    val defaultValue =
+                        resolveParam(params.objectForKey("WFAskActionDefaultAnswer"))
+                    log("⚠️ $prompt. Headless mode uses the shortcut's default answer.")
+                    currentInput = defaultValue
                 }
 
                 "is.workflow.actions.notification" -> {
-                    val title = resolveParam(params.objectForKey("WFNotificationActionTitle")).ifEmpty { "miniWFR" }
-                    val body = resolveParam(params.objectForKey("WFNotificationActionBody")).ifEmpty { currentInput?.toString().orEmpty() }
+                    val title =
+                        resolveParam(params.objectForKey("WFNotificationActionTitle"))
+                            .ifEmpty { "miniWFR" }
+                    val body =
+                        resolveParam(params.objectForKey("WFNotificationActionBody"))
+                            .ifEmpty { currentInput?.toString().orEmpty() }
                     postNotification(title, body)
                 }
 
                 "is.workflow.actions.conditional" -> {
                     if (groupId != null) {
                         val branches = groupMap[groupId].orEmpty()
-                        val elseIdx = branches.firstOrNull { it.second == 1 }?.first
-                        val endIdx = branches.firstOrNull { it.second == 2 }?.first ?: pc
+                        val elseIndex = branches.firstOrNull { it.second == 1 }?.first
+                        val endIndex = branches.firstOrNull { it.second == 2 }?.first ?: pc
+
                         when (mode) {
                             0 -> {
-                                val condCode = (params.objectForKey("WFCondition") as? NSNumber)?.intValue() ?: 4
-                                val rhs = resolveParam(params.objectForKey("WFConditionalActionString"))
-                                val lhs = resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
-                                val passed = evaluateCondition(lhs, condCode, rhs)
-                                if (!passed) {
-                                    pc = elseIdx ?: endIdx
+                                val conditionCode =
+                                    (params.objectForKey("WFCondition") as? NSNumber)
+                                        ?.intValue() ?: 4
+                                val rhs =
+                                    resolveParam(params.objectForKey("WFConditionalActionString"))
+                                val lhs =
+                                    resolveInputOrParam(params.objectForKey("WFInput"))
+                                        ?.toString().orEmpty()
+
+                                if (!evaluateCondition(lhs, conditionCode, rhs)) {
+                                    pc = elseIndex ?: endIndex
                                 }
                             }
-                            1 -> pc = endIdx // Finished the 'If' true branch, jump over 'Otherwise'
+
+                            1 -> pc = endIndex
                         }
                     }
                 }
@@ -307,21 +383,26 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
                 "is.workflow.actions.repeat.count" -> {
                     if (groupId != null) {
                         val branches = groupMap[groupId].orEmpty()
-                        val startIdx = branches.firstOrNull { it.second == 0 }?.first ?: pc
-                        val endIdx = branches.firstOrNull { it.second == 2 }?.first ?: pc
+                        val startIndex =
+                            branches.firstOrNull { it.second == 0 }?.first ?: pc
+                        val endIndex =
+                            branches.firstOrNull { it.second == 2 }?.first ?: pc
+
                         if (mode == 0) {
-                            val count = resolveParam(params.objectForKey("WFRepeatCount")).toIntOrNull() ?: 1
+                            val count =
+                                resolveParam(params.objectForKey("WFRepeatCount"))
+                                    .toIntOrNull() ?: 1
                             repeatMax[groupId] = count
                             repeatCounters[groupId] = 1
                             currentInput = 1
-                            if (count <= 0) pc = endIdx
+                            if (count <= 0) pc = endIndex
                         } else if (mode == 2) {
                             val current = (repeatCounters[groupId] ?: 1) + 1
                             val max = repeatMax[groupId] ?: 1
                             if (current <= max) {
                                 repeatCounters[groupId] = current
                                 currentInput = current
-                                pc = startIdx
+                                pc = startIndex
                             }
                         }
                     }
@@ -332,9 +413,7 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
                     break
                 }
 
-                else -> {
-                    log("⚠️ Unsupported iOS-specific action skipped: $id")
-                }
+                else -> log("⚠️ Unsupported action skipped: $id")
             }
 
             if (uuid != null) {
@@ -342,21 +421,51 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
             }
             pc++
         }
-        log("✅ Finished! Final Output:\n${currentInput ?: "(none)"}")
+
+        log("✅ Finished! Final output: ${currentInput ?: "(none)"}")
     }
 
-    private fun evaluateCondition(lhs: String, conditionCode: Int, rhs: String): Boolean {
+    private suspend fun readClipboard(): String {
+        return try {
+            withContext(Dispatchers.Main) {
+                val manager =
+                    context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            }
+        } catch (error: Exception) {
+            log("⚠️ Clipboard read unavailable: ${error.message}")
+            ""
+        }
+    }
+
+    private suspend fun writeClipboard(text: String) {
+        try {
+            withContext(Dispatchers.Main) {
+                val manager =
+                    context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                manager.setPrimaryClip(ClipData.newPlainText("miniWFR", text))
+            }
+        } catch (error: Exception) {
+            log("⚠️ Clipboard write failed: ${error.message}")
+        }
+    }
+
+    private fun evaluateCondition(
+        lhs: String,
+        conditionCode: Int,
+        rhs: String
+    ): Boolean {
         return when (conditionCode) {
-            4 -> lhs == rhs // is
-            5 -> lhs != rhs // is not
-            99 -> lhs.contains(rhs, ignoreCase = true) // contains
-            999 -> !lhs.contains(rhs, ignoreCase = true) // does not contain
-            8 -> lhs.startsWith(rhs, ignoreCase = true) // begins with
-            9 -> lhs.endsWith(rhs, ignoreCase = true) // ends with
-            0 -> (lhs.toDoubleOrNull() ?: 0.0) < (rhs.toDoubleOrNull() ?: 0.0) // is less than
-            2 -> (lhs.toDoubleOrNull() ?: 0.0) > (rhs.toDoubleOrNull() ?: 0.0) // is greater than
-            100 -> lhs.isNotEmpty() // has any value
-            101 -> lhs.isEmpty() // does not have any value
+            4 -> lhs == rhs
+            5 -> lhs != rhs
+            99 -> lhs.contains(rhs, ignoreCase = true)
+            999 -> !lhs.contains(rhs, ignoreCase = true)
+            8 -> lhs.startsWith(rhs, ignoreCase = true)
+            9 -> lhs.endsWith(rhs, ignoreCase = true)
+            0 -> (lhs.toDoubleOrNull() ?: 0.0) < (rhs.toDoubleOrNull() ?: 0.0)
+            2 -> (lhs.toDoubleOrNull() ?: 0.0) > (rhs.toDoubleOrNull() ?: 0.0)
+            100 -> lhs.isNotEmpty()
+            101 -> lhs.isEmpty()
             else -> lhs.contains(rhs, ignoreCase = true)
         }
     }
@@ -370,43 +479,60 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
     private fun resolveParam(obj: NSObject?): String {
         if (obj == null) return ""
         if (obj is NSString || obj is NSNumber) return obj.toString()
+
         if (obj is NSDictionary) {
-            val valueDict = obj.objectForKey("Value") as? NSDictionary ?: return obj.toString()
-            val attachments = valueDict.objectForKey("attachmentsByRange") as? NSDictionary
+            val valueDict =
+                obj.objectForKey("Value") as? NSDictionary ?: return obj.toString()
+            val attachments =
+                valueDict.objectForKey("attachmentsByRange") as? NSDictionary
             val rawString = valueDict.objectForKey("string")?.toString()
-                        if (rawString != null && attachments != null) {
-                var result: String = rawString
+
+            if (rawString != null && attachments != null) {
+                var result = rawString
                 for (key in attachments.allKeys()) {
-                    val att = attachments.objectForKey(key) as? NSDictionary
-                    val varValue = resolveVariableDict(att)
-                    result = result.replace("\uFFFC", varValue)
+                    val attachment = attachments.objectForKey(key) as? NSDictionary
+                    val value = resolveVariableDict(attachment)
+                    result = result.replace("\uFFFC", value)
                 }
                 return result
             }
 
             return resolveVariableDict(valueDict)
         }
+
         return obj.toString()
     }
 
     private fun resolveVariableDict(dict: NSDictionary?): String {
         if (dict == null) return ""
-        val type = dict.objectForKey("Type")?.toString()
-        return when (type) {
+
+        return when (dict.objectForKey("Type")?.toString()) {
             "ExtensionInput" -> currentInput?.toString().orEmpty()
+
             "Variable" -> {
-                val varName = dict.objectForKey("VariableName")?.toString().orEmpty()
-                namedVariables[varName]?.toString().orEmpty()
+                val name =
+                    dict.objectForKey("VariableName")?.toString().orEmpty()
+                namedVariables[name]?.toString().orEmpty()
             }
+
             "ActionOutput" -> {
-                val outUuid = dict.objectForKey("OutputUUID")?.toString().orEmpty()
-                magicVariables[outUuid]?.toString().orEmpty()
+                val outputUuid =
+                    dict.objectForKey("OutputUUID")?.toString().orEmpty()
+                magicVariables[outputUuid]?.toString().orEmpty()
             }
-            "CurrentDate" -> SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+
+            "CurrentDate" -> SimpleDateFormat(
+                "yyyy-MM-dd HH:mm",
+                Locale.getDefault()
+            ).format(Date())
+
+            // Reading the clipboard from here is synchronous and may be restricted
+            // while the service is in the background. Use the explicit clipboard action.
             "Clipboard" -> {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                log("⚠️ Clipboard variable is unavailable in headless mode.")
+                ""
             }
+
             else -> dict.objectForKey("string")?.toString() ?: ""
         }
     }
@@ -426,40 +552,31 @@ class ShortcutEngine(private val context: Context, private val log: (String) -> 
         }
     }
 
-    private suspend fun showDialog(title: String, message: String) = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { cont ->
-            AlertDialog.Builder(context)
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("OK") { _, _ -> if (cont.isActive) cont.resume(Unit) }
-                .setOnCancelListener { if (cont.isActive) cont.resume(Unit) }
-                .show()
-        }
-    }
-
-    private suspend fun showPromptDialog(prompt: String, defaultText: String): String = withContext(Dispatchers.Main) {
-        suspendCancellableCoroutine { cont ->
-            val input = android.widget.EditText(context).apply { setText(defaultText) }
-            AlertDialog.Builder(context)
-                .setTitle(prompt)
-                .setView(input)
-                .setPositiveButton("Done") { _, _ -> if (cont.isActive) cont.resume(input.text.toString()) }
-                .setNegativeButton("Cancel") { _, _ -> if (cont.isActive) cont.resume("") }
-                .show()
-        }
-    }
-
     private fun postNotification(title: String, body: String) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channelId = "miniwfr_alerts"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            nm.createNotificationChannel(NotificationChannel(channelId, "miniWFR Alerts", NotificationManager.IMPORTANCE_DEFAULT))
+        try {
+            val manager =
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val channelId = "miniwfr_alerts"
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    channelId,
+                    "miniWFR Alerts",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                manager.createNotificationChannel(channel)
+            }
+
+            val notification = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .build()
+
+            manager.notify(UUID.randomUUID().hashCode(), notification)
+        } catch (error: Exception) {
+            log("⚠️ Could not show notification: ${error.message}")
         }
-        val notif = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title)
-            .setContentText(body)
-            .build()
-        nm.notify(UUID.randomUUID().hashCode(), notif)
     }
 }
