@@ -22,15 +22,6 @@
                 <data android:scheme="content" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/x-apple-shortcut" />
-                <data android:mimeType="application/shortcut" />
-            </intent-filter>
-
-            <intent-filter>
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:scheme="file" />
-                <data android:mimeType="application/octet-stream" />
-                <data android:mimeType="application/x-apple-shortcut" />
             </intent-filter>
 
             <intent-filter>
@@ -43,7 +34,6 @@
 
         <service
             android:name=".ShortcutService"
-            android:exported="false"
-            android:foregroundServiceType="shortService" />
+            android:exported="false" />
     </application>
 </manifest>
