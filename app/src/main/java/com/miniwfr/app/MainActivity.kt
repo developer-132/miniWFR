@@ -8,7 +8,6 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 
@@ -20,23 +19,13 @@ class MainActivity : AppCompatActivity() {
         setContentLayout()
         ShortcutInteractionHub.bind(this)
 
-        val uris = mutableListOf<Uri>()
-
-        if (intent?.action == Intent.ACTION_SEND) {
-            val sharedUri = if (android.os.Build.VERSION.SDK_INT >= 33) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-            }
-            sharedUri?.let(uris::add)
-        } else {
-            intent?.data?.let(uris::add)
-        }
+        val uris = collectSharedUris(intent)
 
         if (uris.isNotEmpty()) {
             Intent(this, ShortcutService::class.java).apply {
                 putParcelableArrayListExtra(ShortcutService.EXTRA_URIS, ArrayList(uris))
+                intent?.clipData?.let { clipData = it }
+                addFlags(intent?.flags?.and(Intent.FLAG_GRANT_READ_URI_PERMISSION) ?: 0)
                 startForegroundServiceCompat(this)
             }
         } else {
@@ -66,6 +55,40 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("OK", null)
             .setOnDismissListener { /* Keep the UI available for service interactions. */ }
             .show()
+    }
+
+    private fun collectSharedUris(source: Intent?): List<Uri> {
+        if (source == null) return emptyList()
+
+        val uris = linkedSetOf<Uri>()
+        when (source.action) {
+            Intent.ACTION_SEND -> {
+                val stream = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    source.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    source.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                stream?.let(uris::add)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val streams = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    source.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    source.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                streams?.let(uris::addAll)
+            }
+        }
+
+        source.data?.let(uris::add)
+        source.clipData?.let { clip ->
+            for (index in 0 until clip.itemCount) {
+                clip.getItemAt(index).uri?.let(uris::add)
+            }
+        }
+        return uris.toList()
     }
 
     fun showInteraction(request: InteractionRequest) {
