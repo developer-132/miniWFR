@@ -1,69 +1,43 @@
 package com.miniwfr.app
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
-
-    private lateinit var logView: TextView
-    private lateinit var engine: ShortcutEngine
-
-    private val pickFile = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { runShortcutFromUri(it) }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        engine = ShortcutEngine(this) { line ->
-            runOnUiThread {
-                logView.append("$line\n")
+        val uris = mutableListOf<Uri>()
+
+        if (intent?.action == Intent.ACTION_SEND) {
+            val sharedUri = if (android.os.Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+            sharedUri?.let(uris::add)
+        } else {
+            intent?.data?.let(uris::add)
+        }
+
+        if (uris.isNotEmpty()) {
+            Intent(this, ShortcutService::class.java).apply {
+                putParcelableArrayListExtra(ShortcutService.EXTRA_URIS, ArrayList(uris))
+                startForegroundServiceCompat(this)
             }
         }
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 64, 48, 48)
-        }
-
-        val btn = Button(this).apply {
-            text = "Pick & Run .shortcut File"
-            setOnClickListener { pickFile.launch("*/*") }
-        }
-
-        logView = TextView(this).apply {
-            text = "miniWFR (iOS 17 Engine) ready.\n\n"
-            setPadding(0, 32, 0, 0)
-        }
-
-        val scroll = ScrollView(this).apply { addView(logView) }
-        layout.addView(btn)
-        layout.addView(scroll)
-        setContentView(layout)
-
-        // Handle .shortcut files opened directly from Samsung My Files / Share Sheet
-        intent?.data?.let { runShortcutFromUri(it) }
+        finish()
     }
 
-    private fun runShortcutFromUri(uri: Uri) {
-        logView.text = "Loading shortcut...\n"
-        lifecycleScope.launch {
-            try {
-                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IllegalStateException("Could not read file")
-                val root = engine.parseBytes(bytes)
-                engine.run(root)
-            } catch (e: Exception) {
-                logView.append("❌ Error: ${e.message}\n")
-            }
+    private fun startForegroundServiceCompat(serviceIntent: Intent) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
         }
     }
 }
