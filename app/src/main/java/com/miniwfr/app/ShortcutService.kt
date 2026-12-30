@@ -52,7 +52,7 @@ class ShortcutService : Service() {
     private fun runNextShortcut() {
         if (running) return
 
-        val uri = pendingUris.pollFirst()
+        val uri = if (pendingUris.isEmpty()) null else pendingUris.removeFirst()
         if (uri == null) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelfResult(latestStartId)
