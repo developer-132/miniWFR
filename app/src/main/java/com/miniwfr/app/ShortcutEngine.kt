@@ -488,7 +488,7 @@ class ShortcutEngine(
             val rawString = valueDict.objectForKey("string")?.toString()
 
             if (rawString != null && attachments != null) {
-                var result = rawString
+                var result: String = rawString
                 for (key in attachments.allKeys()) {
                     val attachment = attachments.objectForKey(key) as? NSDictionary
                     val value = resolveVariableDict(attachment)
