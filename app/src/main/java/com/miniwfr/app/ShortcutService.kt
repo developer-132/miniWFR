@@ -57,6 +57,8 @@ class ShortcutService : Service() {
 
                 val engine = ShortcutEngine(applicationContext) { message ->
                     updateNotification(message)
+                }.apply {
+                    setInteraction(ShortcutInteractionHub)
                 }
 
                 val root = engine.parseBytes(bytes)

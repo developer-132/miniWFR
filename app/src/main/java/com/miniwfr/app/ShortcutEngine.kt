@@ -6,9 +6,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.provider.CalendarContract
+import android.provider.ContactsContract
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import com.dd.plist.NSArray
 import com.dd.plist.NSDictionary
@@ -32,9 +36,17 @@ class ShortcutEngine(
     private val context: Context,
     private val log: (String) -> Unit
 ) {
+    private var interaction: ShortcutInteraction? = null
     private val namedVariables = mutableMapOf<String, Any?>()
     private val magicVariables = mutableMapOf<String, Any?>()
     private var currentInput: Any? = null
+
+    fun setInteraction(handler: ShortcutInteraction) {
+        interaction = handler
+    }
+
+    private fun ui(): ShortcutInteraction =
+        interaction ?: ShortcutInteractionHub
 
     /** Extracts the bplist00 payload, including from signed .shortcut files. */
     fun parseBytes(rawBytes: ByteArray): NSDictionary {
@@ -115,6 +127,64 @@ class ShortcutEngine(
             when (id) {
                 "is.workflow.actions.comment",
                 "is.workflow.actions.nothing" -> Unit
+
+                "is.workflow.actions.choosefrommenu" -> {
+                    if (groupId != null) {
+                        val branches = groupMap[groupId].orEmpty()
+                        val endIndex =
+                            branches.firstOrNull { it.second == 2 }?.first
+                                ?: (pc + 1)
+
+                        if (mode == 0) {
+                            val menuItems = params.objectForKey("WFMenuItems") as? NSArray
+                            val items = menuItems?.let(::resolveMenuItems).orEmpty()
+                            val prompt =
+                                resolveParam(params.objectForKey("WFMenuPrompt"))
+                                    .ifEmpty { "Choose" }
+                            val selected = ui().choose(prompt, items)
+                            val selectedTitle = items.getOrNull(selected)
+
+                            val matchingBranch =
+                                branches.firstOrNull { (index, branchMode) ->
+                                    branchMode == 1 &&
+                                        index > pc &&
+                                        index < endIndex &&
+                                        resolveMenuBranchTitle(actions[index])
+                                            .equals(selectedTitle, ignoreCase = true)
+                                }?.first
+
+                            val fallbackBranch =
+                                branches.firstOrNull { (index, branchMode) ->
+                                    branchMode == 1 &&
+                                        index > pc &&
+                                        index < endIndex &&
+                                        resolveMenuBranchTitle(actions[index])
+                                            .contains("Other", ignoreCase = true)
+                                }?.first
+
+                            pc = matchingBranch ?: fallbackBranch ?: endIndex
+                        } else if (mode == 1) {
+                            // Branches not chosen are skipped when execution reaches their marker.
+                            pc = endIndex
+                        }
+                    }
+                }
+
+                "is.workflow.actions.choosefromlist" -> {
+                    val prompt =
+                        resolveParam(params.objectForKey("WFChooseFromListActionPrompt"))
+                            .ifEmpty { "Choose an item" }
+                    val values = resolveInputList(resolveInputOrParam(params.objectForKey("WFInput")))
+                    val labels = values.map(::describeListItem)
+                    val selected = ui().choose(prompt, labels)
+                    currentInput = if (selected >= 0) values.getOrNull(selected) else null
+                }
+
+                "is.workflow.actions.dictionary" -> {
+                    val dictValue =
+                        params.objectForKey("WFItems") as? NSDictionary
+                    currentInput = resolveDictionary(dictValue)
+                }
 
                 "is.workflow.actions.gettext" -> {
                     currentInput = resolveParam(params.objectForKey("WFTextActionText"))
@@ -221,6 +291,32 @@ class ShortcutEngine(
                         }
                 }
 
+                "is.workflow.actions.text.match" -> {
+                    val pattern =
+                        resolveParam(params.objectForKey("WFMatchTextPattern"))
+                    val text =
+                        resolveInputOrParam(params.objectForKey("text"))?.toString().orEmpty()
+                    currentInput = try {
+                        Regex(pattern).findAll(text).map { it.value }.toList()
+                    } catch (_: Exception) {
+                        emptyList<String>()
+                    }
+                }
+
+                "is.workflow.actions.getitemfromlist" -> {
+                    val list = resolveInputList(resolveInputOrParam(params.objectForKey("WFInput")))
+                        .ifEmpty { resolveInputList(currentInput) }
+                    val index =
+                        resolveParam(params.objectForKey("WFItemIndex"))
+                            .toIntOrNull()
+                            ?: resolveParam(params.objectForKey("WFGetItemFromList"))
+                                .toIntOrNull()
+                            ?: 0
+                    currentInput =
+                        if (index >= 0) list.getOrNull(index)
+                        else list.lastOrNull()
+                }
+
                 "is.workflow.actions.math" -> {
                     val a =
                         resolveInputOrParam(params.objectForKey("WFInput"))
@@ -304,7 +400,13 @@ class ShortcutEngine(
                 }
 
                 "is.workflow.actions.openapp" -> {
-                    val bundleId = resolveParam(params.objectForKey("WFAppIdentifier"))
+                    val selectedApp = params.objectForKey("WFSelectedApp")
+                        ?: params.objectForKey("WFAppIdentifier")
+                    val bundleId = if (isAskValue(selectedApp)) {
+                        ui().askText("Which app?")
+                    } else {
+                        resolveParam(selectedApp)
+                    }
                     val androidPackage = mapAppleBundleToAndroid(bundleId)
                     withContext(Dispatchers.Main) {
                         val launchIntent =
@@ -315,6 +417,49 @@ class ShortcutEngine(
                         } else {
                             log("⚠️ App not installed for $bundleId ($androidPackage)")
                         }
+                    }
+                }
+
+                "is.workflow.actions.searchweb" -> {
+                    val queryParam = params.objectForKey("WFInputText")
+                    val query = if (isAskValue(queryParam)) {
+                        ui().askText("What to search for?")
+                    } else {
+                        resolveInputOrParam(queryParam)?.toString().orEmpty()
+                    }
+                    val destination = params.objectForKey("WFSearchWebDestination")
+                    val engineName = if (isAskValue(destination)) {
+                        ui().askText("Which search engine?", "Google")
+                    } else {
+                        resolveParam(destination)
+                    }
+                    val baseUrl = when (engineName.lowercase()) {
+                        "bing" -> "https://www.bing.com/search?q="
+                        "duckduckgo" -> "https://duckduckgo.com/?q="
+                        "yahoo" -> "https://search.yahoo.com/search?p="
+                        "brave" -> "https://search.brave.com/search?q="
+                        else -> "https://www.google.com/search?q="
+                    }
+                    withContext(Dispatchers.Main) {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(baseUrl + URLEncoder.encode(query, "UTF-8")))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+
+                "is.workflow.actions.showwebpage" -> {
+                    val urlParam = params.objectForKey("WFURL")
+                    val urlString = if (isAskValue(urlParam)) {
+                        ui().askText("What URL?")
+                    } else {
+                        resolveInputOrParam(urlParam)?.toString().orEmpty()
+                    }
+                    withContext(Dispatchers.Main) {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(urlString))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
                     }
                 }
 
@@ -330,7 +475,7 @@ class ShortcutEngine(
                         } else {
                             resolveParam(params.objectForKey("WFAlertActionMessage"))
                         }
-                    postNotification(title, message)
+                    ui().alert(title, message)
                 }
 
                 "is.workflow.actions.ask" -> {
@@ -339,8 +484,7 @@ class ShortcutEngine(
                             .ifEmpty { "Input requested by shortcut" }
                     val defaultValue =
                         resolveParam(params.objectForKey("WFAskActionDefaultAnswer"))
-                    log("⚠️ $prompt. Headless mode uses the shortcut's default answer.")
-                    currentInput = defaultValue
+                    currentInput = ui().askText(prompt, defaultValue)
                 }
 
                 "is.workflow.actions.notification" -> {
@@ -351,6 +495,144 @@ class ShortcutEngine(
                         resolveParam(params.objectForKey("WFNotificationActionBody"))
                             .ifEmpty { currentInput?.toString().orEmpty() }
                     postNotification(title, body)
+                }
+
+                "is.workflow.actions.selectphoto" -> {
+                    currentInput = ui().pickImage()
+                }
+
+                "is.workflow.actions.previewdocument" -> {
+                    val value =
+                        resolveInputOrParam(params.objectForKey("WFInput"))
+                            ?.toString().orEmpty()
+                    if (value.isNotEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(value))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
+                    }
+                }
+
+                "is.workflow.actions.filter.contacts" -> {
+                    currentInput = readContacts()
+                }
+
+                "is.workflow.actions.filter.reminders" -> {
+                    currentInput = readReminderEntries()
+                }
+
+                "com.apple.mobilephone.call" -> {
+                    val contact = resolveInputOrParam(params.objectForKey("WFCallContact"))
+                    val phone = (contact as? ContactEntry)?.phone
+                        ?: contact?.toString().orEmpty()
+                    withContext(Dispatchers.Main) {
+                        context.startActivity(
+                            Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(phone)}"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                }
+
+                "is.workflow.actions.sendmessage" -> {
+                    val recipient = resolveInputOrParam(params.objectForKey("WFSendMessageActionRecipients"))
+                    val phone = (recipient as? ContactEntry)?.phone
+                        ?: recipient?.toString().orEmpty()
+                    val textParam = params.objectForKey("WFSendMessageContent")
+                    val text = if (isAskValue(textParam)) {
+                        ui().askText("What to say?")
+                    } else {
+                        resolveParam(textParam)
+                    }
+                    withContext(Dispatchers.Main) {
+                        context.startActivity(
+                            Intent(Intent.ACTION_SENDTO).apply {
+                                data = Uri.parse("smsto:${Uri.encode(phone)}")
+                                putExtra("sms_body", text)
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                        )
+                    }
+                }
+
+                "is.workflow.actions.takephoto" -> {
+                    currentInput = ui().takePhoto()
+                }
+
+                "is.workflow.actions.takevideo" -> {
+                    val qualityParam = params.objectForKey("WFCameraCaptureQuality")
+                    if (isAskValue(qualityParam)) ui().askText("What should the quality be?", "High")
+                    currentInput = ui().takeVideo()
+                }
+
+                "is.workflow.actions.savetocameraroll" -> {
+                    val value =
+                        resolveInputOrParam(params.objectForKey("WFInput"))?.toString().orEmpty()
+                    log("Saved media remains at $value")
+                }
+
+                "is.workflow.actions.properties.reminders" -> {
+                    val reminder =
+                        resolveInputOrParam(params.objectForKey("WFInput"))
+                    val property = resolveParam(params.objectForKey("WFContentItemPropertyName"))
+                    currentInput = when (reminder) {
+                        is ReminderEntry -> when (property) {
+                            "Title" -> reminder.title
+                            "Notes" -> reminder.notes
+                            "Due Date", "Deadline" -> reminder.due
+                            else -> reminder.title
+                        }
+                        else -> reminder?.toString().orEmpty()
+                    }
+                }
+
+                "is.workflow.actions.pausemusic" -> {
+                    sendMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                }
+
+                "is.workflow.actions.skipback" -> {
+                    sendMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                }
+
+                "is.workflow.actions.skipforward" -> {
+                    sendMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                }
+
+                "is.workflow.actions.setvolume" -> {
+                    val volumeParam = params.objectForKey("WFVolume")
+                    val volumeText = if (isAskValue(volumeParam)) {
+                        ui().askText("How loud?", "50")
+                    } else {
+                        resolveParam(volumeParam)
+                    }
+                    val percent =
+                        volumeText.toDoubleOrNull()?.let { if (it > 1.0) it else it * 100.0 }
+                            ?: 50.0
+                    setVolume(percent)
+                }
+
+                "is.workflow.actions.getipaddress" -> {
+                    val source =
+                        resolveParam(params.objectForKey("WFIPAddressSourceOption"))
+                    currentInput = if (source == "Local") getLocalIp() else getExternalIp()
+                }
+
+                "is.workflow.actions.reboot" -> {
+                    val modeParam = params.objectForKey("WFShutdownMode")
+                    val mode = if (isAskValue(modeParam)) {
+                        ui().askText("What do you want to do?", "Shutdown")
+                    } else {
+                        resolveParam(modeParam)
+                    }
+                    log("⚠️ Device power actions are restricted by Android: $mode")
+                }
+
+                "is.workflow.actions.waittoreturn" -> {
+                    ui().alert(
+                        "miniOS Paused",
+                        "Return to miniWFR to continue the shortcut."
+                    )
                 }
 
                 "is.workflow.actions.conditional" -> {
@@ -425,6 +707,213 @@ class ShortcutEngine(
         log("✅ Finished! Final output: ${currentInput ?: "(none)"}")
     }
 
+    private data class ContactEntry(val name: String, val phone: String) {
+        override fun toString(): String = name
+    }
+
+    private data class ReminderEntry(val title: String, val notes: String, val due: String)
+    private data class DictionaryEntry(val label: String, val value: String) {
+        override fun toString(): String = value
+    }
+
+    private fun resolveMenuBranchTitle(action: NSDictionary): String {
+        val params =
+            action.objectForKey("WFWorkflowActionParameters") as? NSDictionary
+                ?: return ""
+        return resolveParam(params.objectForKey("WFMenuItemTitle"))
+            .ifEmpty { resolveParam(params.objectForKey("WFMenuItemAttributedTitle")) }
+    }
+
+    private fun resolveMenuItems(items: NSArray): List<String> {
+        val result = mutableListOf<String>()
+        for (index in 0 until items.count()) {
+            val item = items.objectAtIndex(index)
+            result += when (item) {
+                is NSString, is NSNumber -> item.toString()
+                is NSDictionary -> resolveParam(item)
+                else -> item.toString()
+            }
+        }
+        return result
+    }
+
+    private fun resolveDictionary(dict: NSDictionary?): Map<String, Any?> {
+        if (dict == null) return emptyMap()
+        val items = dict.objectForKey("WFDictionaryFieldValueItems") as? NSArray
+            ?: return emptyMap()
+        val result = mutableMapOf<String, Any?>()
+        for (index in 0 until items.count()) {
+            val item = items.objectAtIndex(index) as? NSDictionary ?: continue
+            val key = resolveParam(item.objectForKey("WFKey"))
+            val value = item.objectForKey("WFValue")
+            result[key] = resolveParam(value)
+        }
+        return result
+    }
+
+    private fun resolveInputList(input: Any?): List<Any?> {
+        return when (input) {
+            null -> emptyList()
+            is List<*> -> input
+            is JSONArray -> (0 until input.length()).map { input.opt(it) }
+            is NSArray -> (0 until input.count()).map { input.objectAtIndex(it) }
+            is Map<*, *> -> input.entries.map {
+                DictionaryEntry(it.key?.toString().orEmpty(), it.value?.toString().orEmpty())
+            }
+            else -> listOf(input)
+        }
+    }
+
+    private fun describeListItem(item: Any?): String {
+        return when (item) {
+            null -> "(empty)"
+            is ContactEntry -> item.name
+            is ReminderEntry -> item.title
+            is DictionaryEntry -> item.label
+            is NSDictionary -> {
+                val titleKeys = listOf("Name", "Title", "Label")
+                titleKeys.firstNotNullOfOrNull { key ->
+                    item.objectForKey(key)?.toString()
+                } ?: item.toString()
+            }
+            is JSONObject -> item.optString("title", item.optString("name", item.toString()))
+            else -> item.toString()
+        }
+    }
+
+    private fun isAskValue(obj: NSObject?): Boolean {
+        if (obj !is NSDictionary) return false
+        val value = obj.objectForKey("Value") as? NSDictionary
+        if (value?.objectForKey("Type")?.toString() == "Ask") return true
+        return obj.objectForKey("Type")?.toString() == "Ask"
+    }
+
+    private fun readContacts(): List<ContactEntry> {
+        val result = mutableListOf<ContactEntry>()
+        try {
+            val cursor = context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null,
+                null,
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+            )
+            cursor?.use {
+                val nameColumn =
+                    it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val numberColumn =
+                    it.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (it.moveToNext()) {
+                    val name = it.getString(nameColumn)
+                    val phone = it.getString(numberColumn)
+                    if (!name.isNullOrBlank() && !phone.isNullOrBlank()) {
+                        result += ContactEntry(name, phone)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            log("⚠️ Could not read contacts: ${error.message}")
+        }
+        return result
+    }
+
+    private fun readReminderEntries(): List<ReminderEntry> {
+        val result = mutableListOf<ReminderEntry>()
+        try {
+            val start = System.currentTimeMillis()
+            val end = start + 1000L * 60 * 60 * 24 * 365
+            val uri = CalendarContract.Instances.CONTENT_URI
+                .buildUpon()
+                .appendPath(start.toString())
+                .appendPath(end.toString())
+                .build()
+            val cursor = context.contentResolver.query(
+                uri,
+                arrayOf(
+                    CalendarContract.Instances.TITLE,
+                    CalendarContract.Instances.DESCRIPTION,
+                    CalendarContract.Instances.BEGIN
+                ),
+                null,
+                null,
+                "${CalendarContract.Instances.BEGIN} DESC"
+            )
+            cursor?.use {
+                val titleColumn = it.getColumnIndex(CalendarContract.Instances.TITLE)
+                val notesColumn = it.getColumnIndex(CalendarContract.Instances.DESCRIPTION)
+                val beginColumn = it.getColumnIndex(CalendarContract.Instances.BEGIN)
+                while (it.moveToNext()) {
+                    val title = it.getString(titleColumn).orEmpty()
+                    val notes = it.getString(notesColumn).orEmpty()
+                    val begin = it.getLong(beginColumn)
+                    val due = SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm",
+                        Locale.getDefault()
+                    ).format(Date(begin))
+                    result += ReminderEntry(title, notes, due)
+                }
+            }
+        } catch (error: Exception) {
+            log("⚠️ Could not read calendar reminders: ${error.message}")
+        }
+        return result
+    }
+
+    private fun sendMediaKey(keyCode: Int) {
+        val intent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+            putExtra(
+                Intent.EXTRA_KEY_EVENT,
+                android.view.KeyEvent(
+                    android.view.KeyEvent.ACTION_DOWN,
+                    keyCode
+                )
+            )
+        }
+        context.sendOrderedBroadcast(intent, null)
+    }
+
+    private suspend fun setVolume(percent: Double) {
+        withContext(Dispatchers.Main) {
+            val manager =
+                context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val index =
+                (manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) *
+                    percent.coerceIn(0.0, 100.0) / 100.0).toInt()
+            manager.setStreamVolume(
+                AudioManager.STREAM_MUSIC,
+                index,
+                0
+            )
+        }
+    }
+
+    private suspend fun getExternalIp(): String =
+        withContext(Dispatchers.IO) {
+            try {
+                URL("https://api.ipify.org").openStream()
+                    .bufferedReader().use { it.readText().trim() }
+            } catch (error: Exception) {
+                "Unavailable"
+            }
+        }
+
+    private fun getLocalIp(): String {
+        val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+        while (interfaces.hasMoreElements()) {
+            val addresses = interfaces.nextElement().inetAddresses
+            while (addresses.hasMoreElements()) {
+                val address = addresses.nextElement()
+                if (!address.isLoopbackAddress && address is java.net.Inet4Address) {
+                    return address.hostAddress.orEmpty()
+                }
+            }
+        }
+        return "Unavailable"
+    }
+
     private suspend fun readClipboard(): String {
         return try {
             withContext(Dispatchers.Main) {
@@ -472,6 +961,18 @@ class ShortcutEngine(
 
     private fun resolveInputOrParam(obj: NSObject?): Any? {
         if (obj == null) return currentInput
+        if (obj is NSDictionary) {
+            val valueDict = obj.objectForKey("Value") as? NSDictionary
+            if (valueDict?.objectForKey("Type")?.toString() == "ActionOutput") {
+                val outputUuid = valueDict.objectForKey("OutputUUID")?.toString().orEmpty()
+                return magicVariables[outputUuid] ?: currentInput
+            }
+            if (valueDict?.objectForKey("Type")?.toString() == "Variable") {
+                val name =
+                    valueDict.objectForKey("VariableName")?.toString().orEmpty()
+                return namedVariables[name] ?: currentInput
+            }
+        }
         val resolved = resolveParam(obj)
         return resolved.ifEmpty { currentInput }
     }
@@ -505,6 +1006,10 @@ class ShortcutEngine(
 
     private fun resolveVariableDict(dict: NSDictionary?): String {
         if (dict == null) return ""
+        val nestedValue = dict.objectForKey("WFValue") as? NSDictionary
+        if (nestedValue != null) {
+            return resolveParam(nestedValue)
+        }
 
         return when (dict.objectForKey("Type")?.toString()) {
             "ExtensionInput" -> currentInput?.toString().orEmpty()
@@ -521,10 +1026,53 @@ class ShortcutEngine(
                 magicVariables[outputUuid]?.toString().orEmpty()
             }
 
-            "CurrentDate" -> SimpleDateFormat(
-                "yyyy-MM-dd HH:mm",
-                Locale.getDefault()
-            ).format(Date())
+            "CurrentDate" -> {
+                val aggrandizements =
+                    dict.objectForKey("Aggrandizements") as? NSArray
+                var datePattern = "yyyy-MM-dd HH:mm"
+                var dateStyle: String? = null
+                var timeStyle: String? = null
+                aggrandizements?.let {
+                    for (index in 0 until it.count()) {
+                        val item = it.objectAtIndex(index) as? NSDictionary ?: continue
+                        dateStyle = item.objectForKey("WFDateFormatStyle")?.toString()
+                            ?: dateStyle
+                        timeStyle = item.objectForKey("WFTimeFormatStyle")?.toString()
+                            ?: timeStyle
+                    }
+                }
+                datePattern = when (dateStyle) {
+                    "Short" -> "M/d/yy"
+                    "Long" -> "MMMM d, yyyy"
+                    "Relative" -> "yyyy-MM-dd"
+                    else -> "yyyy-MM-dd"
+                }
+                if (timeStyle != null && timeStyle != "None") {
+                    datePattern += when (timeStyle) {
+                        "Short" -> " h:mm a"
+                        "Medium", "Long" -> " hh:mm:ss a"
+                        else -> " HH:mm"
+                    }
+                }
+                SimpleDateFormat(datePattern, Locale.getDefault()).format(Date())
+            }
+
+            "DeviceDetails" -> {
+                val property = dict.objectForKey("PropertyName")?.toString()
+                when (property) {
+                    "Name" -> android.provider.Settings.Global.getString(
+                        context.contentResolver,
+                        "device_name"
+                    ).orEmpty()
+                    "Device Model" -> Build.MODEL
+                    "OS" -> "Android"
+                    "System Version" -> Build.VERSION.RELEASE
+                    "System Build Number" -> Build.DISPLAY
+                    else -> Build.MODEL
+                }
+            }
+
+            "Ask" -> ""
 
             // Reading the clipboard from here is synchronous and may be restricted
             // while the service is in the background. Use the explicit clipboard action.
