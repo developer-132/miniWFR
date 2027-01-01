@@ -57,3 +57,5 @@ This was originally going to be made in _Sketchware Pro_ for my Shortcut I wante
 - If
 - Repeat with Count
 - Exit Shortcut
+
+> If you were curious, the name stands for mini Workflows Runner/Runtime, with Workflows being the old name for Apple Shortcuts.
